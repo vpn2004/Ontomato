@@ -1,5 +1,21 @@
 import type { ReportSubmission } from "./contract";
 import { evidenceValueKey, type EvidenceStatistic } from "./evidence";
+import type { ReportScopeReview } from "./scope-review";
+
+export interface ReviewedSubmission {
+  report: ReportSubmission;
+  evidenceVersion: string;
+  evidenceIds: string[];
+  statistics: EvidenceStatistic[];
+  verdict: { checks: Array<{ id: string; passed: boolean; reason: string }>; issues: string[]; suggestions?: string[] };
+}
+
+export interface ReportVerificationMemory {
+  policy: string;
+  contractVersion: string;
+  scope?: ReportScopeReview;
+  final?: ReviewedSubmission;
+}
 
 /** Describe actual changes without copying the entire previous report into another review. */
 export function buildReportReviewChanges(
@@ -12,6 +28,7 @@ export function buildReportReviewChanges(
     return [...new Set([...old.keys(), ...current.keys()])].filter((id) => old.get(id) !== current.get(id));
   };
   const markdownChanged = previous.report.markdown !== report.markdown;
+  const changedAssertionIds = changed(previous.report.highRiskAssertions ?? [], report.highRiskAssertions ?? []);
   let markdownChange: { oldText: string; newText: string } | undefined;
   if (markdownChanged) {
     const before = previous.report.markdown; const after = report.markdown;
@@ -24,6 +41,7 @@ export function buildReportReviewChanges(
   return {
     markdownChanged, markdownChange, markdownChangeOmitted: markdownChanged && !markdownChange ? true : undefined,
     changedClaimIds: changed(previous.report.claims, report.claims),
+    ...(changedAssertionIds.length ? { changedAssertionIds } : {}),
     changedRequirementIds: changed(previous.report.requirements, report.requirements),
     changedEvidenceUseIds: changed(previous.report.evidenceUse, report.evidenceUse),
     newEvidenceIds: evidenceIds.filter((id) => !previous.evidenceIds.includes(id)),

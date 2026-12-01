@@ -68,7 +68,7 @@ describe("request-scoped stage timing", () => {
     expect(timing.durationMs).toBe(700);
     expect(timing.startedAt).toBe(5000);
     expect(finish("failed")).toBe(timing);
-    expect(logs.info).toHaveBeenCalledTimes(1);
+    expect(logs.info).toHaveBeenCalledTimes(2);
   });
 
   it("does not let an observation callback replace results or errors", async () => {
@@ -76,5 +76,35 @@ describe("request-scoped stage timing", () => {
     expect(await measureStage("test", async () => 42, { onFinish })).toBe(42);
     const error = new Error("original");
     await expect(measureStage("test", async () => { throw error; }, { onFinish })).rejects.toBe(error);
+  });
+
+  it("records starts immediately and preserves nested and parallel span identities", async () => {
+    let release!: () => void;
+    const pending = measureStage("parent", async () => {
+      await Promise.all([
+        measureStage("child", async () => new Promise<void>(r => { release = r; })),
+        measureStage("sibling", async () => 1),
+      ]);
+    });
+    const starts = () => logs.info.mock.calls.filter(c => c[0] === "query stage started").map(c => c[1]);
+    expect(starts().map(s => s.stage)).toEqual(["parent", "child", "sibling"]);
+    const [parent, child, sibling] = starts();
+    expect(child.parentSpanId).toBe(parent.spanId);
+    expect(sibling.parentSpanId).toBe(parent.spanId);
+    expect(child.spanId).not.toBe(sibling.spanId);
+    await measureStage("independent", async () => 1);
+    expect(starts()[3].parentSpanId).toBeUndefined();
+    release(); await pending;
+    const ends = logs.info.mock.calls.filter(c => c[0] === "query stage completed").map(c => c[1]);
+    expect(ends.find(e => e.stage === "child")?.spanId).toBe(child.spanId);
+    expect(ends.find(e => e.stage === "child")?.parentSpanId).toBe(parent.spanId);
+  });
+
+  it("isolates a failed diagnostic sink from execution", async () => {
+    logs.info.mockImplementation(() => { throw new Error("sink unavailable"); });
+    expect(await measureStage("ok", async () => 42)).toBe(42);
+    const error = new Error("operation failed");
+    await expect(measureStage("fail", async () => { throw error; })).rejects.toBe(error);
+    logs.info.mockReset();
   });
 });

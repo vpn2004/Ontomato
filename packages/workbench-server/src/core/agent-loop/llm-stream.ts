@@ -1,3 +1,4 @@
+import { createModelObservation } from "../../logging/report-diagnostics";
 import type {
   EgressTextContent as TextContent,
   EgressToolCallContent as ToolCallContent,
@@ -156,7 +157,7 @@ export async function* streamChatCompletion(
   tools: AgentTool[],
   signal?: AbortSignal,
   maxTokens?: number
-): AsyncGenerator<AssistantStreamEvent, AssistantMessage> {
+): AsyncGenerator<AssistantStreamEvent, AssistantMessage & { timedOut?: boolean }> {
   const langChainMessages = convertMessagesToLangChain(systemPrompt, messages);
   // Reasoning replays first (outer), custom override wins last (inner): without
   // custom messages the replay survives, with custom messages the whole array
@@ -173,12 +174,16 @@ export async function* streamChatCompletion(
     maxTokenCandidates.length > 0 ? Math.min(...maxTokenCandidates) : undefined;
   const timeoutMs = typeof modelConfig.timeoutMs === "number" && Number.isFinite(modelConfig.timeoutMs) && modelConfig.timeoutMs > 0
     ? Math.floor(modelConfig.timeoutMs) : DEFAULT_TIMEOUT_MS;
+  const identity = modelConfig.llmLog;
+  const observation = identity?.agentName.startsWith("report-")
+    ? createModelObservation(identity, timeoutMs, langChainMessages.length) : undefined;
+  const tracedFetch = observation ? observation.wrapFetch(fetch ?? globalThis.fetch) : fetch;
   const llm = useApproximateTokenCounter(
     new ChatOpenAI({
       configuration: {
         baseURL: baseUrl,
         apiKey: modelConfig.apiKey,
-        ...(fetch ? { fetch } : {}),
+        ...(tracedFetch ? { fetch: tracedFetch } : {}),
       },
       modelName: modelConfig.modelName,
       timeout: timeoutMs,
@@ -255,6 +260,7 @@ export async function* streamChatCompletion(
       // --- Text content ---
       const content = chunk.content;
       if (typeof content === "string" && content.length > 0) {
+        observation?.output("text");
         textBuf += content;
         yield {
           type: "text_delta",
@@ -271,6 +277,7 @@ export async function* streamChatCompletion(
         additionalKwargs?.reasoning ??
         additionalKwargs?.reasoning_text;
       if (typeof reasoningDelta === "string" && reasoningDelta.length > 0) {
+        observation?.output("thinking");
         thinkingBuf += reasoningDelta;
         yield {
           type: "thinking_delta",
@@ -286,6 +293,7 @@ export async function* streamChatCompletion(
         for (const tc of toolCallChunks) {
           const idx = tc.index ?? 0;
 
+          if (tc.id || tc.name || tc.args) observation?.output("tool");
           if (tc.id) {
             // New tool call starting
             pendingToolCalls.set(idx, {
@@ -348,7 +356,9 @@ export async function* streamChatCompletion(
     }
     // A normally-ended stream with zero raw chunks is an error, reported
     // through the existing catch below; only cancellation skips it.
+    combinedSignal.throwIfAborted();
     if (rawChunkCount === 0 && !signal?.aborted) throw createEmptyChatStreamError();
+    observation?.end("success", usage);
     tracker?.successFromChunks(loggedChunks);
   } catch (err) {
     const aborted = signal?.aborted;
@@ -356,9 +366,14 @@ export async function* streamChatCompletion(
     if (!aborted) {
       logger.error("LLM stream error", { error: errMsg });
     }
+    observation?.end(aborted ? "cancelled" : timeoutSignal.aborted ? "timeout" : "error", usage);
     if (aborted) tracker?.cancel();
     else tracker?.fail(err);
-    return buildErrorMessage(aborted ? "aborted" : "error", errMsg);
+    const failure = buildErrorMessage(aborted ? "aborted" : "error", errMsg);
+    return !aborted && timeoutSignal.aborted ? { ...failure, timedOut: true } : failure;
+  } finally {
+    // Consumer-driven iterator closure can bypass both success and catch.
+    observation?.end(timeoutSignal.aborted && !signal?.aborted ? "timeout" : "cancelled", usage);
   }
 
   // Also detect stop reason from accumulated tool calls

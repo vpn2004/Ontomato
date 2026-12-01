@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { evidenceHash, evidenceValueKey, type EvidenceStatistic, type ReportEvidence } from "./evidence";
+import { evidenceHash, evidenceValueKey, sparseReportFields, type EvidenceStatistic, type ReportEvidence } from "./evidence";
+import { validateHighRiskAssertions } from "./assertions";
 
 export interface ReportContract {
   version: string;
@@ -15,11 +16,19 @@ export function buildReportContract(originalQuestion: string, instruction: strin
   return { version: evidenceHash([originalQuestion, instruction]), originalQuestion, instruction, requirements };
 }
 
+const countUnits = ["query_rows", "populated_rows", "distinct_non_null_keys"] as const;
+const countBasisSchema = z.object({ unit: z.enum(countUnits), field: z.string().min(1).optional() });
+const highRiskAssertionSchema = z.object({
+  id: z.string().min(1), kind: z.enum(["physical_location", "action_execution"]), quote: z.string().min(1),
+  subjectId: z.string().min(1), datasetId: z.string().min(1), row: z.number().int().nonnegative(),
+  subjectField: z.string().min(1), valueField: z.string().min(1), timeField: z.string().min(1),
+});
+
 const claimSchema = z.discriminatedUnion("kind", [
   z.object({ id: z.string().min(1), statement: z.string().min(1), kind: z.literal("cell"),
     datasetId: z.string(), row: z.number().int().nonnegative(), field: z.string(), value: z.unknown() }),
   z.object({ id: z.string().min(1), statement: z.string().min(1), kind: z.literal("statistic"),
-    statisticId: z.string(), value: z.unknown() }),
+    statisticId: z.string(), countBasis: countBasisSchema.optional(), value: z.unknown() }),
 ]);
 export const reportSubmissionSchema = z.object({
   contractVersion: z.string(), markdown: z.string().min(1).max(150_000),
@@ -27,6 +36,7 @@ export const reportSubmissionSchema = z.object({
     explanation: z.string().min(1), evidenceIds: z.array(z.string()) })),
   evidenceUse: z.array(z.object({ id: z.string(), reason: z.string().min(1) })),
   claims: z.array(claimSchema),
+  highRiskAssertions: z.array(highRiskAssertionSchema).optional(),
 });
 export type ReportSubmission = z.infer<typeof reportSubmissionSchema>;
 
@@ -41,11 +51,21 @@ export const REPORT_SUBMISSION_PARAMETERS = {
     claims: { type: "array", items: { type: "object", properties: {
       id: { type: "string" }, statement: { type: "string" }, kind: { type: "string", enum: ["cell", "statistic"] },
       datasetId: { type: "string", description: "Required for cell claims" }, row: { type: "integer", minimum: 0 }, field: { type: "string" },
+      countBasis: { type: "object", description: "Declare the count used in the statement and Markdown. For count/group_count with sparse fields use query_rows (within the group for group_count). For count_non_null / distinct_non_null use populated_rows / distinct_non_null_keys and the exact receipt field. Do not describe query rows as child results.", properties: {
+        unit: { type: "string", enum: [...countUnits] }, field: { type: "string" },
+      }, required: ["unit"] },
       statisticId: { type: "string", description: "Required for statistic claims; use a returned computation ID" }, value: {
         description: "Exact JSON source value. Keep numbers numeric, booleans boolean, null null, and arrays/objects structured. Never stringify a number or a computation receipt.",
         anyOf: [{ type: "number" }, { type: "string" }, { type: "boolean" }, { type: "null" }, { type: "array", items: {} }, { type: "object", additionalProperties: true }],
       },
     }, required: ["id", "statement", "kind", "value"] } },
+    highRiskAssertions: { type: "array", description: "Evidence for product physical observations and executed quarantine, scrap, destruction or recall. Each entry binds one standalone sentence or table cell to a source row. On revision, omit this list to retain it, or send the full replacement list (possibly empty) after editing a statement.", items: { type: "object", properties: {
+      id: { type: "string" }, kind: { type: "string", enum: ["physical_location", "action_execution"] }, quote: { type: "string", description: "Exact standalone sentence as specified in the report instructions, with one product and the observation or execution time." },
+      subjectId: { type: "string" }, datasetId: { type: "string" }, row: { type: "integer", minimum: 0 },
+      subjectField: { type: "string", description: "Product serial field on the observation or execution row." },
+      valueField: { type: "string", description: "Raw observed location or executed action from its record." },
+      timeField: { type: "string", description: "Business time of this observation or execution." },
+    }, required: ["id", "kind", "quote", "subjectId", "datasetId", "row", "subjectField", "valueField", "timeField"] } },
   }, required: ["contractVersion", "markdown", "requirements", "evidenceUse", "claims"],
 };
 
@@ -97,6 +117,16 @@ export function exactIdIssues(actual: string[], expected: string[], label: strin
   return issues;
 }
 
+function expectedCountBasis(stat: EvidenceStatistic): z.infer<typeof countBasisSchema> | undefined {
+  switch (stat.operation) {
+    case "count":
+    case "group_count": return { unit: "query_rows" };
+    case "count_non_null": return { unit: "populated_rows", field: stat.fields[0] };
+    case "distinct_non_null": return { unit: "distinct_non_null_keys", field: stat.fields[0] };
+    default: return undefined;
+  }
+}
+
 export function validateReportSubmission(
   value: unknown, contract: ReportContract, evidence: ReportEvidence, statistics: Map<string, EvidenceStatistic>,
 ): { report?: ReportSubmission; issues: string[]; complete: boolean } {
@@ -107,6 +137,7 @@ export function validateReportSubmission(
     ...exactIdIssues(report.requirements.map((r) => r.id), contract.requirements.map((r) => r.id), "requirement"),
     ...exactIdIssues(report.evidenceUse.map((r) => r.id), evidence.datasets.map((d) => d.id), "evidence"),
   ];
+  issues.push(...validateHighRiskAssertions({ markdown: report.markdown, assertions: report.highRiskAssertions ?? [], evidence }));
   if (report.contractVersion !== contract.version) issues.push(`Task contract version mismatch. Use contractVersion=${contract.version}; the evidence bundle version is a different identifier.`);
   const byId = new Map(evidence.datasets.map((d) => [d.id, d]));
   for (const requirement of report.requirements) {
@@ -118,6 +149,7 @@ export function validateReportSubmission(
   }
   if (new Set(report.claims.map((c) => c.id)).size !== report.claims.length) issues.push("Duplicate claim IDs.");
   if (!report.claims.length && evidence.datasets.some((d) => d.data.length)) issues.push("Supply evidence-linked claims for the report's key facts.");
+  const sparseDatasets = new Map<string, boolean>();
   let claimedStatisticsComplete = true;
   for (const claim of report.claims) {
     if (claim.kind === "cell") {
@@ -127,6 +159,16 @@ export function validateReportSubmission(
       const stat = statistics.get(claim.statisticId);
       const sources = stat ? [stat.datasetId, ...(stat.inputs ?? []).map((input) => input.datasetId)] : [];
       if (!stat || sources.some((id) => !byId.has(id)) || evidenceValueKey(stat.value) !== evidenceValueKey(claim.value)) issues.push(`Claim ${claim.id} does not match a computed statistic. The referenced receipt value is ${valueHint(stat?.value)}; received ${valueHint(claim.value)}.`);
+      const source = stat && byId.get(stat.datasetId);
+      if (stat && source) {
+        const basis = expectedCountBasis(stat);
+        if (basis && !sparseDatasets.has(source.id)) sparseDatasets.set(source.id, sparseReportFields(source).length > 0);
+        if ((claim.countBasis || (basis && sparseDatasets.get(source.id))) &&
+          (!basis || evidenceValueKey(claim.countBasis ?? null) !== evidenceValueKey(basis))) {
+          const expected = basis ? JSON.stringify(basis) : "no countBasis";
+          issues.push(`Claim ${claim.id}: receipt ${stat.operation} supports ${expected}. Match countBasis, the claim statement and Markdown to the measured population. To count child rows or unique children, compute a receipt on their non-null identity field.`);
+        }
+      }
       if (stat && (stat.sourceTruncated || stat.sourceComplete === false || sources.some((id) => {
         const source = byId.get(id); return !source?.sourceComplete || source.truncated;
       }))) claimedStatisticsComplete = false;

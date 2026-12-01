@@ -4,6 +4,50 @@ import { createReportBudget } from "../budget";
 afterEach(() => { vi.useRealTimers(); });
 
 describe("separate report reasoning and collection budgets", () => {
+  it("observes elapsed, collection and remaining allowances without changing their deadlines", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    const budget = createReportBudget({ reasoningMs: 20_000, totalMs: 60_000 });
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(budget.snapshot()).toMatchObject({ elapsedMs: 5_000, collectionMs: 0, reasoningMs: 5_000, remainingReasoningMs: 15_000, remainingTotalMs: 55_000 });
+      const collection = budget.collect(() => new Promise<void>(resolve => setTimeout(resolve, 30_000)));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(budget.snapshot()).toMatchObject({ elapsedMs: 15_000, collectionMs: 10_000, reasoningMs: 5_000, remainingReasoningMs: 15_000, remainingTotalMs: 45_000 });
+      await vi.advanceTimersByTimeAsync(20_000);
+      await collection;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(budget.snapshot()).toMatchObject({ elapsedMs: 50_000, collectionMs: 30_000, reasoningMs: 20_000, remainingReasoningMs: 0, remainingTotalMs: 10_000 });
+      expect(budget.signal.aborted).toBe(true);
+      budget.dispose();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(budget.snapshot().elapsedMs).toBe(50_000);
+    } finally { budget.dispose(); }
+  });
+  it("allows the observed long report duration while preserving the one-hour total limit", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    const budget = createReportBudget();
+    try {
+      await vi.advanceTimersByTimeAsync(2_700_000 - 1);
+      expect(budget.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(budget.signal.aborted).toBe(true);
+      expect(budget.signal.reason.message).toContain("reasoning");
+      budget.dispose();
+
+      const overall = createReportBudget();
+      try {
+        const collection = overall.collect(() => new Promise<void>(() => {}));
+        const rejected = expect(collection).rejects.toThrow("total");
+        await vi.advanceTimersByTimeAsync(2_700_000);
+        expect(overall.signal.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(900_000);
+        expect(overall.signal.aborted).toBe(true);
+        expect(overall.signal.reason.message).toContain("total");
+        await rejected;
+      } finally { overall.dispose(); }
+    } finally { budget.dispose(); }
+  });
+
   it("lets a long bounded collection finish without consuming the report reasoning allowance", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     const budget = createReportBudget({ reasoningMs: 20_000, totalMs: 60_000 });

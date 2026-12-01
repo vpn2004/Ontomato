@@ -1,10 +1,11 @@
+import { observeReportTools, recordReportState, type ReportStateObservation } from "../../../logging/report-diagnostics";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { resolveModelForRole } from "../../../config/model-resolver";
-import { runAgentLoop } from "../../../core/agent-loop/agent-loop";
+import { ModelTimeoutRetryExhausted, runAgentLoop } from "../../../core/agent-loop/agent-loop";
 import { createHarnessRun } from "../../../core/agent-loop/session-run";
 import type { AgentState, AgentTool, ModelConfig } from "../../../core/agent-loop/types";
-import { renderPrompt } from "../../../core/prompts/loader";
+import { getPromptTemplate, renderPrompt } from "../../../core/prompts/loader";
 import { harnessSessions } from "../../../infrastructure/harness-sessions";
 import { measureStage } from "../../../logging/stage-timing";
 import { buildReportContract, exactIdIssues, REPORT_SUBMISSION_PARAMETERS, reviseReportSubmission, validateReportSubmission, type ReportContract, type ReportSubmission } from "./contract";
@@ -13,22 +14,18 @@ import { openReportCheckpoint, saveReportCheckpoint, type ReportCheckpoint } fro
 import { reviewReportScope, type ReportScopeReview } from "./scope-review";
 import { createReportBudget } from "./budget";
 import { buildCollectionContext, collectionSelectionsParameter } from "./collection-context";
-import { buildReportReviewChanges } from "./review-memory";
+import { buildReportReviewChanges, type ReviewedSubmission, type ReportVerificationMemory } from "./review-memory";
+import { blockingPresentationIssues, savedEvidenceNotice } from "./presentation";
 
 const compactionPromptKeys = {
   system: "standard-chat.report.compaction.system",
   summarize: "standard-chat.report.compaction.summarize",
   update: "standard-chat.report.compaction.update",
 };
-const reviewSchema = z.object({ checks: z.array(z.object({ id: z.string(), passed: z.boolean(), reason: z.string() })), issues: z.array(z.string()) });
+const editorialSuggestions = ["shorter_headings", "shorter_paragraphs", "list_formatting", "table_formatting"] as const;
+const reviewSchema = z.object({ checks: z.array(z.object({ id: z.string(), passed: z.boolean(), reason: z.string() })),
+  issues: z.array(z.string()), suggestions: z.array(z.string()).default([]) });
 type ReportReview = z.infer<typeof reviewSchema>;
-interface ReviewedSubmission {
-  report: ReportSubmission;
-  evidenceVersion: string;
-  evidenceIds: string[];
-  statistics: EvidenceStatistic[];
-  verdict: ReportReview;
-}
 export interface ReportHarnessInput {
   threadId: string;
   requestSeq: number;
@@ -69,17 +66,31 @@ export async function runReportHarness(input: ReportHarnessInput): Promise<Repor
   let evidence = checkpoint.evidence;
   const statistics = new Map((checkpoint.statistics.length ? checkpoint.statistics : input.seed?.statistics ?? []).map((s) => [s.id, s]));
   let draft = checkpoint.report ?? input.seed?.report;
-  let lastReview = checkpoint.review ?? input.seed?.review;
+  const savedReview = checkpoint.review ?? input.seed?.review;
+  let lastReview = savedReview ? { passed: savedReview.passed, issues: savedReview.issues } : undefined;
   let result: ReportHarnessResult | undefined;
   const rejectedSubmissions = new Map<string, number>();
   const reviewCache = new Map<string, ReportReview>();
   let previousFinal: ReviewedSubmission | undefined;
+  let previousScope: ReportScopeReview | undefined;
+  let verificationPolicy: string | undefined;
+  const observe = (fields: Pick<ReportStateObservation, "event"> & Partial<ReportStateObservation>) => recordReportState({
+    agentRunId: turnId, evidenceVersion: evidence.version, datasets: evidence.datasets.length,
+    rows: evidence.datasets.reduce((n, dataset) => n + dataset.data.length, 0), statistics: statistics.size,
+    sourceComplete: evidence.sourceComplete, ...budget.snapshot(), ...fields,
+  });
+  const persistedReview = (): ReportCheckpoint["review"] => {
+    const memory: ReportVerificationMemory | undefined = verificationPolicy && (previousScope || previousFinal)
+      ? { policy: verificationPolicy, contractVersion: contract.version, scope: previousScope, final: previousFinal } : undefined;
+    return memory ? { passed: lastReview?.passed ?? false, issues: lastReview?.issues ?? [], memory } : lastReview;
+  };
   const save = async (phase: string, review?: { passed: boolean; issues: string[] }) => {
     signal.throwIfAborted();
     if (review) lastReview = review;
     try {
-      await saveReportCheckpoint(sessionId, turnId, { contract, evidence, statistics: [...statistics.values()], phase, report: draft, review: lastReview });
+      await saveReportCheckpoint(sessionId, turnId, { contract, evidence, statistics: [...statistics.values()], phase, report: draft, review: persistedReview() });
     } catch (error) { failure.abort(error); throw error; }
+    observe({ event: "checkpoint", phase, issueCount: lastReview?.issues.length, reportChars: draft?.markdown.length });
     signal.throwIfAborted();
     input.onCheckpoint?.(phase !== "completed");
   };
@@ -91,9 +102,26 @@ export async function runReportHarness(input: ReportHarnessInput): Promise<Repor
       timeoutMs: resolved.timeoutSeconds ? resolved.timeoutSeconds * 1000 : 600_000, maxRetries: resolved.maxRetries,
       llmLog: { agentName: "report-investigator", agentRunId: turnId } };
     const scopeCache = new Map<string, ReportScopeReview>();
-    let previousScope: ReportScopeReview | undefined;
+    // Bump this semantic version when verification or evidence-tool behavior changes.
+    // Hash prompt templates instead of rendered prompts so runtime clock changes do not invalidate recovery.
+    verificationPolicy = evidenceHash([2, config.baseUrl, config.modelName, config.modelKwargs, config.maxTokens, resolved.contextWindow,
+      input.locale ?? "follow the original user question",
+      ...["scope-review", "review", "system"].map((name) => getPromptTemplate(`standard-chat.report.${name}`)),
+      createReportEvidenceTools(() => evidence, statistics, input.locale).map(({ name, description, parameters }) => ({ name, description, parameters })),
+    ]);
+    const memory = savedReview?.memory;
+    if (memory?.policy === verificationPolicy && memory.contractVersion === contract.version) {
+      previousScope = memory.scope;
+      previousFinal = memory.final?.report.contractVersion === contract.version ? memory.final : undefined;
+      if (previousScope?.evidenceVersion === evidence.version &&
+        exactIdIssues(previousScope.evidenceIds, evidence.datasets.map((d) => d.id), "evidence").length === 0 &&
+        exactIdIssues(previousScope.checks.map((c) => c.id), contract.requirements.map((r) => r.id), "requirement").length === 0) {
+        scopeCache.set(evidence.version, previousScope);
+      }
+    }
     const checkScope = async () => {
       const cached = scopeCache.get(evidence.version);
+      observe({ event: "scope.check", cacheHit: !!cached, issueCount: cached?.issues.length });
       if (cached) return cached;
       progress("正在核对调查范围与已收集证据", "Checking investigation scope against collected evidence");
       await save("checking_scope");
@@ -106,6 +134,15 @@ export async function runReportHarness(input: ReportHarnessInput): Promise<Repor
       return checked;
     };
     const initialScope = await checkScope();
+    // Saved-evidence recovery cannot expand an immutable, incomplete evidence set.
+    if (input.seed && !input.collect && initialScope.issues.length) {
+      const markdown = input.locale?.startsWith("zh")
+        ? "现有证据仍缺少核验所需的记录。请针对下列缺口发起补查。"
+        : "The saved evidence has gaps. Run a follow-up query for the records listed below.";
+      await save("partial", { passed: false, issues: initialScope.issues });
+      await harnessSessions.finishTurn(sessionId, turnId, "completed");
+      return { status: "partial", markdown, issues: initialScope.issues };
+    }
     const tools = createReportEvidenceTools(() => evidence, statistics, input.locale);
     tools.push({
       name: "check_report_scope", executionMode: "sequential",
@@ -133,6 +170,7 @@ export async function runReportHarness(input: ReportHarnessInput): Promise<Repor
         const question = params.question.trim();
         const savedContext = buildCollectionContext(evidence, params.evidenceSelections);
         const key = evidenceHash([question, savedContext]);
+        observe({ event: "collection", repeated: repeatedQueries.has(key) });
         if (repeatedQueries.has(key)) return textResult(`${repeatedQueries.get(key)!}\nThis request was already collected. Complete any other missing scopes, then call check_report_scope before drafting.`);
         progress("正在补充调查证据", "Collecting missing investigation evidence");
         await save("collecting");
@@ -171,6 +209,7 @@ export async function runReportHarness(input: ReportHarnessInput): Promise<Repor
           progress("正在核验报告的事实与调查范围", "Verifying report facts and investigation coverage");
           await save("reviewing");
           let review = reviewCache.get(signature);
+          observe({ event: "report.check", cacheHit: !!review });
           if (!review) {
             review = await measureStage("analysis.report.verify", () => reviewReport({ contract, report: checked.report!, evidence, statistics, config,
               scopeReview: scopeCache.get(evidence.version), previous: previousFinal,
@@ -183,13 +222,16 @@ export async function runReportHarness(input: ReportHarnessInput): Promise<Repor
           if (!checked.complete) issues.push("Some required scopes are blocked or source results are incomplete; this cannot be a fully verified investigation.");
         }
         const passed = issues.length === 0;
+        observe({ event: "report.check", passed, issueCount: issues.length });
         const repeats = (rejectedSubmissions.get(signature) ?? 0) + 1;
         if (!passed) rejectedSubmissions.set(signature, repeats);
         await save(passed ? "completed" : "drafting", { passed, issues });
         // Progressing repairs retain the wall-clock budget; repeated identical failures cannot spin forever.
         if (passed || repeats >= 3) {
           if (!draft) throw new Error("No valid report draft was submitted.");
-          result = { markdown: draft.markdown, status: passed ? "verified" : "partial", issues };
+          const withheld = !passed && blockingPresentationIssues(draft, evidence).length > 0;
+          result = { markdown: withheld ? savedEvidenceNotice(evidence.datasets.length, input.locale) : draft.markdown,
+            status: passed ? "verified" : "partial", issues };
           await save(passed ? "completed" : "partial", { passed, issues });
           return { ...textResult({ accepted: passed, issues }), terminate: true };
         }
@@ -225,8 +267,9 @@ export async function runReportHarness(input: ReportHarnessInput): Promise<Repor
     await save("drafting");
     await measureStage("analysis.report.generate", async () => { await runAgentLoop(
       `${reportEvidenceContext(evidence, input.locale)}\nEvidence readiness checks: ${JSON.stringify(initialScope)}\nResolve missing required collection scopes before drafting long prose. Scope approval is not final report approval.\n${statistics.size ? `Saved computation receipts (reuse their IDs; do not recompute unchanged evidence):\n${JSON.stringify([...statistics.values()])}\n` : ""}${draft ? `Previous submission (requires revalidation; use revise_report to repair it):\n${JSON.stringify(draft)}` : ""}\n${lastReview ? `Previous verification feedback:\n${JSON.stringify(lastReview)}` : ""}`,
-      state, config, () => {}, signal, {
+      state, config, observeReportTools("report-investigator", turnId, tools.map(t => t.name)), signal, {
         session: await createHarnessRun(harnessSessions, { sessionId, turnId, contextWindow: resolved.contextWindow, promptKeys: compactionPromptKeys }),
+        retryModelTimeoutOnce: true,
         onStop: async () => {
           if (result) return undefined;
           if (++prematureStops > 2) throw new Error("Report stopped without submitting its evidence and completion checks.");
@@ -239,11 +282,26 @@ export async function runReportHarness(input: ReportHarnessInput): Promise<Repor
     await harnessSessions.finishTurn(sessionId, turnId, "completed");
     return result!;
   } catch (error) {
+    const timedOut = error instanceof ModelTimeoutRetryExhausted
+      && !input.signal?.aborted && !budget.signal.aborted && evidence.datasets.length > 0;
+    const zh = input.locale?.startsWith("zh");
+    const issue = zh ? "报告模型请求超时，核验尚未完成。" : "The report model timed out before verification finished.";
+    if (timedOut) lastReview = { passed: false, issues: [...new Set([issue, ...(lastReview?.issues ?? [])])] };
+    const phase = input.signal?.aborted ? "cancelled" : timedOut ? "partial" : "failed";
+    let saved = false;
     try {
-      await saveReportCheckpoint(sessionId, turnId, { contract, evidence, statistics: [...statistics.values()], phase: input.signal?.aborted ? "cancelled" : "failed",
-        report: draft, review: lastReview, error: error instanceof Error ? error.message : String(error) });
+      await saveReportCheckpoint(sessionId, turnId, { contract, evidence, statistics: [...statistics.values()], phase,
+        report: draft, review: persistedReview(), error: error instanceof Error ? error.message : String(error) });
+      saved = true;
+      observe({ event: "checkpoint", phase, reportChars: draft?.markdown.length, issueCount: lastReview?.issues.length,
+        stopCause: input.signal?.aborted ? "cancelled" : budget.signal.aborted ? "budget" : timedOut ? "model_timeout" : "error" });
     } finally {
-      await harnessSessions.finishTurn(sessionId, turnId, input.signal?.aborted ? "cancelled" : "failed");
+      await harnessSessions.finishTurn(sessionId, turnId, timedOut && saved ? "completed" : input.signal?.aborted ? "cancelled" : "failed");
+    }
+    if (timedOut) {
+      input.signal?.throwIfAborted();
+      input.onCheckpoint?.(true);
+      return { markdown: savedEvidenceNotice(evidence.datasets.length, input.locale), status: "partial", issues: lastReview!.issues };
     }
     throw error;
   } finally { budget.dispose(); }
@@ -253,7 +311,8 @@ function textResult(value: unknown) {
   return { content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }] };
 }
 
-async function reviewReport(input: { contract: ReportContract; report: ReportSubmission; evidence: ReportEvidence;
+/** Verify a completed draft against its saved evidence, including when replaying an acceptance case. */
+export async function reviewReport(input: { contract: ReportContract; report: ReportSubmission; evidence: ReportEvidence;
   statistics: Map<string, EvidenceStatistic>; config: ModelConfig; contextWindow: number; sessionId: string; signal: AbortSignal; locale?: string;
   scopeReview?: ReportScopeReview; previous?: ReviewedSubmission;
 }): Promise<ReportReview> {
@@ -263,17 +322,21 @@ async function reviewReport(input: { contract: ReportContract; report: ReportSub
   let review: ReportReview | undefined;
   const tools: AgentTool[] = [...createReportEvidenceTools(() => input.evidence, new Map(input.statistics), input.locale), {
     name: "finish_report_review", executionMode: "sequential",
-    description: "Return one verdict per original requirement ID plus all factual or scope problems in the report. Missing or replaced IDs are rejected.",
+    description: "Return one verdict per original requirement ID plus blocking factual or scope problems in issues. Use suggestions only for the enumerated cosmetic edits. A revision to a number, population, unit or factual interpretation belongs in issues. Missing or replaced IDs are rejected.",
     parameters: { type: "object", properties: {
       checks: { type: "array", items: { type: "object", properties: { id: { type: "string" }, passed: { type: "boolean" }, reason: { type: "string" } }, required: ["id", "passed", "reason"] } },
-      issues: { type: "array", items: { type: "string" } },
+      issues: { type: "array", description: "Unresolved blocking factual, interpretation or required-scope errors only. Empty when all requirements pass; never include positive findings or optional suggestions.", items: { type: "string" } },
+      suggestions: { type: "array", description: "Optional presentation changes. Select only applicable codes. A factual correction stays in issues even if the business recommendation is unaffected.", items: { type: "string", enum: [...editorialSuggestions] } },
     }, required: ["checks", "issues"] },
     async execute(_id, params) {
       input.signal.throwIfAborted();
       const checked = reviewSchema.parse(params);
       const ids = exactIdIssues(checked.checks.map((c) => c.id), input.contract.requirements.map((r) => r.id), "requirement");
       if (ids.length) return textResult({ accepted: false, issues: ids });
-      review = { checks: checked.checks, issues: [...checked.issues, ...checked.checks.filter((c) => !c.passed).map((c) => `${c.id}: ${c.reason}`)] };
+      // Some providers return strings outside the advertised enum. Preserve that feedback for correction.
+      const cosmetic = (item: string) => editorialSuggestions.some(code => code === item);
+      review = { checks: checked.checks, suggestions: checked.suggestions.filter(cosmetic),
+        issues: [...checked.issues, ...checked.suggestions.filter(item => !cosmetic(item)), ...checked.checks.filter((c) => !c.passed).map((c) => `${c.id}: ${c.reason}`)] };
       return { ...textResult(review), terminate: true };
     },
   }];
@@ -288,8 +351,9 @@ async function reviewReport(input: { contract: ReportContract; report: ReportSub
         scope: "The host matched each listed claim to its exact raw cell or deterministic statistic value and JSON type. This does NOT validate the claim's business interpretation, query scope, or the report's uncited prose." },
       statistics: [...input.statistics.values()], evidence: JSON.parse(reportEvidenceContext(input.evidence, input.locale, 65_000)) }),
       { systemPrompt: renderPrompt("standard-chat.report.review", { currentTime: new Date().toISOString(), locale: input.locale ?? "follow the original user question" }), messages: [], tools, isStreaming: false },
-      { ...input.config, llmLog: { agentName: "report-reviewer", agentRunId: turnId } }, () => {}, input.signal, {
+      { ...input.config, llmLog: { agentName: "report-reviewer", agentRunId: turnId } }, observeReportTools("report-reviewer", turnId, tools.map(t => t.name)), input.signal, {
         session: await createHarnessRun(harnessSessions, { sessionId, turnId, contextWindow: input.contextWindow, promptKeys: compactionPromptKeys }),
+        retryModelTimeoutOnce: true,
         onStop: async () => { if (++stops > 1) throw new Error("Report reviewer did not return structured checks."); return "Return the per-requirement verdict using finish_report_review."; },
       });
     input.signal.throwIfAborted();

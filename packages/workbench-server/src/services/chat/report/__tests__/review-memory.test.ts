@@ -34,6 +34,14 @@ describe("final verification revision context", () => {
     expect(changes.markdownChange).toBeUndefined();
     expect(changes.markdownChangeOmitted).toBe(true);
   });
+  it("identifies replaced or withdrawn product receipts when the visible text stays the same", () => {
+    const assertion = { id: "physical", kind: "physical_location" as const, quote: "One observation.", subjectId: "P-1",
+      datasetId: "table", row: 0, subjectField: "product_sn", valueField: "observed_physical_location", timeField: "observed_at" };
+    const before = { ...previous, report: { ...report, highRiskAssertions: [assertion] } };
+    const revised = { ...report, highRiskAssertions: [{ ...assertion, row: 1 }] };
+    expect(buildReportReviewChanges(before, revised, [], [])).toMatchObject({ markdownChanged: false, changedAssertionIds: ["physical"] });
+    expect(buildReportReviewChanges(before, report, [], [])).toMatchObject({ changedAssertionIds: ["physical"] });
+  });
   it("compares structured values independent of JSONB key order but preserves types", () => {
     const original = { ...report, claims: [{ ...report.claims[0]!, value: { b: 2, a: 1 } }] };
     const reordered: ReportSubmission = { ...report, claims: [{ ...report.claims[0]!, value: { a: 1, b: 2 } }] };

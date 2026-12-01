@@ -5,8 +5,14 @@ import { buildReportContract } from "../contract";
 const fake = vi.hoisted(() => ({
   mode: "valid", calls: [] as string[], prompts: [] as string[], reviewInputs: [] as any[], scopeCalls: 0, scopeSizes: [] as number[], scopeInputs: [] as any[], saves: [] as any[], stages: [] as Array<{ name: string; outcome: string }>, seq: 0, submission: {} as any,
 }));
+vi.mock("../../../../logging/report-diagnostics", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../../../logging/report-diagnostics")>(), recordReportState: vi.fn(),
+}));
 vi.mock("../../../../config/model-resolver", () => ({ resolveModelForRole: async () => ({ contextWindow: 100000, maxTokens: 10000 }) }));
-vi.mock("../../../../core/prompts/loader", () => ({ renderPrompt: (key: string, args: any) => `${key} ${JSON.stringify(args)}` }));
+vi.mock("../../../../core/prompts/loader", () => ({
+  getPromptTemplate: (key: string) => `${key} template`,
+  renderPrompt: (key: string, args: any) => `${key} ${JSON.stringify(args)}`,
+}));
 vi.mock("../../../../logging/stage-timing", () => ({ measureStage: async (name: string, run: () => unknown) => {
   try { const result = await run(); fake.stages.push({ name, outcome: "completed" }); return result; }
   catch (error) { fake.stages.push({ name, outcome: "failed" }); throw error; }
@@ -27,6 +33,7 @@ vi.mock("../../../../core/agent-loop/llm-stream", () => ({
     yield { type: "thinking_delta", delta: "checking" };
     if (config.llmLog.agentName === "report-scope-reviewer") {
       fake.scopeCalls++;
+      if (fake.mode === "scope-timeout") return { role: "assistant", content: [], stopReason: "error", timedOut: true };
       const input = JSON.parse(messages[0].content[0].text);
       expect(input).not.toHaveProperty("report");
       fake.scopeSizes.push(input.evidence.datasets.length);
@@ -38,6 +45,9 @@ vi.mock("../../../../core/agent-loop/llm-stream", () => ({
       } }], stopReason: "tool_calls" };
     }
     fake.calls.push(config.llmLog.agentName);
+    if (fake.mode === "persistent-timeout" || (fake.mode === "single-timeout" && fake.calls.length === 1)) {
+      return { role: "assistant", content: [], stopReason: "error", errorMessage: "The operation was aborted due to timeout", timedOut: true };
+    }
     if (fake.mode === "model-error" || (fake.mode === "collect-fails" && fake.calls.length > 1)) return { role: "assistant", content: [], stopReason: "error", errorMessage: "Model unavailable" };
     if (fake.mode === "premature" && fake.calls.length === 1) return { role: "assistant", content: [{ type: "text", text: "Done" }], stopReason: "stop" };
     if (["collect", "collect-new", "collect-fails", "scope-regression"].includes(fake.mode) && fake.calls.length === 1) return { role: "assistant", content: [{ type: "toolCall", id: "collect", name: "collect_report_evidence",
@@ -56,10 +66,11 @@ vi.mock("../../../../core/agent-loop/llm-stream", () => ({
       const input = JSON.parse(messages[0].content[0].text);
       fake.reviewInputs.push(input);
       expect(input.hostChecks.matchedClaimIds).toEqual(input.report.claims.map((claim: any) => claim.id));
-      const failed = fake.mode === "review-fails" || (fake.mode === "prose-repair" && input.report.markdown.includes("not executed"));
+      const failed = ["review-fails", "review-failed-check-only"].includes(fake.mode) || (fake.mode === "prose-repair" && input.report.markdown.includes("not executed"));
       return { role: "assistant", content: [{ type: "toolCall", id: "review", name: "finish_report_review", arguments: {
         checks: input.contract.requirements.map((r: any) => ({ id: r.id, passed: !failed, reason: "Verified scope" })),
-        issues: failed ? ["Supplier-wide scope omitted or recall prose contradicts its evidence"] : [],
+        issues: failed && fake.mode !== "review-failed-check-only" ? ["Supplier-wide scope omitted or recall prose contradicts its evidence"] : [],
+        suggestions: fake.mode === "review-fact-as-style" ? ["shorter_headings", "The projection includes parent-only rows, correct the reported child count."] : ["review-suggestion", "review-failed-check-only"].includes(fake.mode) ? ["shorter_headings"] : [],
       } }], stopReason: "tool_calls" };
     }
     if (fake.mode === "progressive-repair") {
@@ -77,6 +88,11 @@ vi.mock("../../../../core/agent-loop/llm-stream", () => ({
         ? { ...fake.submission, markdown: "Recall is not executed." }
         : { markdownEdits: [{ oldText: "Recall is not executed.", newText: "Recall is running." }] },
     }], stopReason: "tool_calls" };
+    if (fake.mode === "location-repair" && fake.calls.length === 2) return { role: "assistant", content: [{ type: "toolCall",
+      id: "repair-location", name: "revise_report", arguments: { markdownEdits: [
+        { oldText: "SN-1 仍在厂内。", newText: "SN-1 的实物位置待核实，确认在厂后冻结并复检。" },
+      ] },
+    }], stopReason: "tool_calls" };
     if (fake.mode === "repair") {
       const first = fake.calls.length === 1;
       return { role: "assistant", content: [{ type: "toolCall", id: `repair-${fake.calls.length}`,
@@ -88,6 +104,7 @@ vi.mock("../../../../core/agent-loop/llm-stream", () => ({
     return { role: "assistant", content: [{ type: "toolCall", id: `submit-${fake.calls.length}`, name: "submit_report", arguments: fake.submission }], stopReason: "tool_calls" };
   },
 }));
+import { recordReportState } from "../../../../logging/report-diagnostics";
 import { runReportHarness } from "../harness";
 import { harnessSessions } from "../../../../infrastructure/harness-sessions";
 
@@ -105,6 +122,132 @@ beforeEach(() => {
 });
 
 describe("real report loop with deterministic model responses", () => {
+  const noLocationEvidence = () => {
+    const packet = createReportEvidence({ queryRunId: "inspection", completed: true, datasets: [
+      { subQuestion: "Inspection", data: [{ product_sn: "SN-1", status: "待检" }] },
+    ] as any });
+    const source = packet.datasets[0]!.id;
+    fake.submission.markdown = "SN-1 状态为待检。SN-1 仍在厂内。";
+    fake.submission.evidenceUse = [{ id: source, reason: "Inspection status" }];
+    fake.submission.requirements[0].evidenceIds = [source];
+    fake.submission.claims = [{ id: "inspection", kind: "cell", statement: "SN-1 状态为待检", datasetId: source, row: 0, field: "status", value: "待检" }];
+    return { ...input, evidence: packet, locale: "zh-CN" };
+  };
+  it("repairs unsupported product location before spending a final review and preserves known inspection status", async () => {
+    fake.mode = "location-repair";
+    const result = await runReportHarness(noLocationEvidence());
+    expect(result.status).toBe("verified");
+    expect(result.markdown).toContain("待检。SN-1 的实物位置待核实");
+    expect(fake.reviewInputs.map((value) => value.report.markdown)).toEqual([result.markdown]);
+    expect(fake.saves.at(-1).phase).toBe("completed");
+  });
+  it("keeps a repeatedly rejected location draft available for repair without displaying it as a partial report", async () => {
+    const result = await runReportHarness(noLocationEvidence());
+    expect(result.status).toBe("partial");
+    expect(result.markdown).toContain("1 张");
+    expect(result.markdown).not.toContain("仍在厂内");
+    expect(fake.calls).toEqual(Array(3).fill("report-investigator"));
+    expect(fake.saves.at(-1)).toMatchObject({ phase: "partial", report: fake.submission, review: { passed: false } });
+  });
+  it("withholds a saved location claim on recovery when the new review times out", async () => {
+    const context = noLocationEvidence();
+    fake.mode = "persistent-timeout";
+    const result = await runReportHarness({ ...context, seed: { statistics: [], report: fake.submission,
+      review: { passed: true, issues: [] } } });
+    expect(result.status).toBe("partial");
+    expect(result.markdown).not.toContain("仍在厂内");
+    expect(fake.saves.at(-1)).toMatchObject({ report: fake.submission, review: { passed: false } });
+  });
+  it("retains optional review suggestions without blocking a factually supported report", async () => {
+    fake.mode = "review-suggestion";
+    const result = await runReportHarness(input);
+    expect(result.status).toBe("verified");
+    expect(result.issues).toEqual([]);
+    expect(fake.calls).toEqual(["report-investigator", "report-reviewer"]);
+    expect(fake.saves.at(-1).review.memory.final.verdict.suggestions).toEqual(["shorter_headings"]);
+  });
+  it("retains a factual correction as blocking feedback even if a provider puts it among cosmetic suggestions", async () => {
+    fake.mode = "review-fact-as-style";
+    const result = await runReportHarness(input);
+    expect(result.status).toBe("partial");
+    expect(result.issues).toContain("The projection includes parent-only rows, correct the reported child count.");
+    expect(fake.saves.at(-1).review.memory.final.verdict.suggestions).toEqual(["shorter_headings"]);
+  });
+  it("still blocks failed requirement checks when issues is empty and suggestions are present", async () => {
+    fake.mode = "review-failed-check-only";
+    const result = await runReportHarness(input);
+    expect(result.status).toBe("partial");
+    expect(result.issues).toContain(`${contract.requirements[0]!.id}: Verified scope`);
+    expect(fake.saves.at(-1).review.passed).toBe(false);
+    expect(fake.saves.at(-1).review.memory.final.verdict.suggestions).toEqual(["shorter_headings"]);
+  });
+  it("resumes saved scope and review context while independently checking revised prose", async () => {
+    fake.mode = "review-fails";
+    expect((await runReportHarness({ ...input, methodology: "Supplemental writing guidance" })).status).toBe("partial");
+    const saved = structuredClone(fake.saves.at(-1));
+    expect(saved.review.memory.scope.evidenceVersion).toBe(evidence.version);
+    expect(saved.review.memory.final.verdict.issues).not.toHaveLength(0);
+    fake.mode = "valid";
+    fake.submission.markdown = "Recall is running; supplier scope is included.";
+    expect((await runReportHarness({ ...input, requestSeq: 1, seed: saved })).status).toBe("verified");
+    expect(fake.scopeCalls).toBe(1);
+    expect(fake.reviewInputs).toHaveLength(2);
+    expect(fake.reviewInputs[1].previousReview.issues).toEqual(saved.review.memory.final.verdict.issues);
+    expect(fake.reviewInputs[1].changes.markdownChanged).toBe(true);
+    expect(fake.saves.at(-1).review.memory.final.report.markdown).toBe(fake.submission.markdown);
+  });
+  it("keeps the verification policy stable when the runtime clock changes", async () => {
+    await runReportHarness(input);
+    const saved = structuredClone(fake.saves.at(-1));
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2027-01-02T03:04:05Z"));
+      fake.scopeCalls = 0;
+      fake.reviewInputs = [];
+      expect((await runReportHarness({ ...input, requestSeq: 1, seed: saved })).status).toBe("verified");
+      expect(fake.scopeCalls).toBe(0);
+      expect(fake.reviewInputs[0].previousReview).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("does not reuse saved scope approval after evidence changes", async () => {
+    await runReportHarness(input);
+    const saved = structuredClone(fake.saves.at(-1));
+    const newer = createReportEvidence({ queryRunId: "new-source", completed: true, datasets: [{ data: [{ status: "running" }] }] } as any);
+    fake.submission.evidenceUse = [{ id: newer.datasets[0]!.id, reason: "New source" }];
+    fake.submission.requirements[0].evidenceIds = [newer.datasets[0]!.id];
+    fake.submission.claims[0].datasetId = newer.datasets[0]!.id;
+    expect((await runReportHarness({ ...input, requestSeq: 1, evidence: newer, seed: saved })).status).toBe("verified");
+    expect(fake.scopeCalls).toBe(2);
+    expect(fake.scopeInputs[1].previousReview.evidenceVersion).toBe(evidence.version);
+    expect(fake.reviewInputs[1].scopeReview.evidenceVersion).toBe(newer.version);
+  });
+  it("discards persisted review memory when its policy or contract no longer matches", async () => {
+    await runReportHarness(input);
+    const saved = structuredClone(fake.saves.at(-1));
+    expect(saved.review.memory).toBeDefined();
+    for (const key of ["policy", "contractVersion"]) {
+      const stale = structuredClone(saved);
+      stale.review.memory[key] = "obsolete";
+      await runReportHarness({ ...input, requestSeq: 1, seed: stale });
+      expect(fake.scopeInputs.at(-1).previousReview).toBeUndefined();
+      expect(fake.reviewInputs.at(-1).previousReview).toBeUndefined();
+    }
+    expect(fake.scopeCalls).toBe(3);
+  });
+  it("persists a completed scope check if drafting fails, without pretending final verification passed", async () => {
+    fake.mode = "model-error";
+    await expect(runReportHarness(input)).rejects.toThrow();
+    const saved = fake.saves.at(-1);
+    expect(saved.review.passed).toBe(false);
+    expect(saved.review.memory.scope.evidenceVersion).toBe(evidence.version);
+    expect(saved.review.memory.final).toBeUndefined();
+    fake.mode = "review-fails";
+    expect((await runReportHarness({ ...input, requestSeq: 1, seed: saved })).status).toBe("partial");
+    expect(fake.scopeCalls).toBe(1);
+    expect(fake.reviewInputs).toHaveLength(1);
+  });
   it("passes the request language preference through collection review, drafting and final review", async () => {
     expect((await runReportHarness({ ...input, locale: "zh-CN" })).status).toBe("verified");
     expect(fake.prompts).toHaveLength(3);
@@ -128,6 +271,26 @@ describe("real report loop with deterministic model responses", () => {
     expect(result.issues.join(" ")).toContain("downstream termination");
     expect(fake.scopeCalls).toBe(1);
     expect(fake.calls).not.toContain("report-reviewer");
+  });
+  it("returns the verified scope gaps when a saved-evidence-only recovery cannot collect missing records", async () => {
+    fake.mode = "scope-gap";
+    const result = await runReportHarness({ ...input, seed: { statistics: [] }, locale: "zh-CN" });
+    expect(result.status).toBe("partial");
+    expect(result.issues.join(" ")).toContain("downstream termination");
+    expect(result.markdown).toContain("补查");
+    expect(fake.scopeCalls).toBe(1);
+    expect(fake.calls).toEqual([]);
+    expect(fake.saves.at(-1)).toMatchObject({ phase: "partial", review: { passed: false }, evidence });
+  });
+  it("keeps the saved draft and returns the missing collection scope without spending another writing round", async () => {
+    fake.mode = "scope-gap";
+    const result = await runReportHarness({ ...input, seed: { statistics: [], report: fake.submission }, locale: "zh-CN" });
+    expect(result.status).toBe("partial");
+    expect(result.markdown).toContain("补查");
+    expect(result.issues.join(" ")).toContain("downstream termination");
+    expect(fake.saves.at(-1)).toMatchObject({ phase: "partial", report: fake.submission, evidence, review: { passed: false } });
+    expect(fake.scopeCalls).toBe(1);
+    expect(fake.calls).toEqual([]);
   });
   it("checks scope once after a batch of collections and reuses it at submission", async () => {
     fake.mode = "collect-batch";
@@ -208,7 +371,7 @@ describe("real report loop with deterministic model responses", () => {
     const review = { passed: false, issues: ["Unresolved downstream scope"] };
     await expect(runReportHarness({ ...input, seed: { statistics: [], report: fake.submission, review } })).rejects.toThrow();
     expect(fake.saves[0].review).toEqual(review);
-    expect(fake.saves.at(-1).review).toEqual(review);
+    expect(fake.saves.at(-1).review).toMatchObject(review);
   });
   it("rechecks full semantics after a targeted prose edit while reusing unchanged scope", async () => {
     fake.mode = "prose-repair";
@@ -244,11 +407,33 @@ describe("real report loop with deterministic model responses", () => {
     expect(fake.calls).toEqual(["report-investigator", "report-investigator", "report-reviewer"]);
     expect(fake.saves.at(-1).report.requirements).toEqual(fake.submission.requirements);
   });
+  it("retries an interrupted report model request once without restarting the scope review", async () => {
+    fake.mode = "single-timeout";
+    expect((await runReportHarness(input)).status).toBe("verified");
+    expect(fake.scopeCalls).toBe(1);
+    expect(fake.calls).toEqual(["report-investigator", "report-investigator", "report-reviewer"]);
+  });
+  it.each(["scope-timeout", "persistent-timeout"])("returns a resumable evidence summary when %s exhausts the retry", async (mode) => {
+    fake.mode = mode;
+    const result = await runReportHarness({ ...input, locale: "zh-CN" });
+    expect(result.status).toBe("partial");
+    expect(result.markdown).toContain("1 张");
+    expect(result.issues.join(" ")).toContain("超时");
+    expect(fake.saves.at(-1)).toMatchObject({ phase: "partial", review: { passed: false }, evidence });
+    expect(recordReportState).toHaveBeenLastCalledWith(expect.objectContaining({
+      event: "checkpoint", phase: "partial", stopCause: "model_timeout", datasets: 1, remainingReasoningMs: expect.any(Number),
+    }));
+    if (mode === "scope-timeout") expect(fake.scopeCalls).toBe(2);
+    else expect(fake.calls).toEqual(["report-investigator", "report-investigator"]);
+  });
   it("records a failed report stage when the model ends without a submitted result", async () => {
     fake.mode = "model-error";
     await expect(runReportHarness(input)).rejects.toThrow("checked report");
     expect(fake.stages).toContainEqual({ name: "analysis.report.generate", outcome: "failed" });
     expect(fake.saves.at(-1).phase).toBe("failed");
+    expect(recordReportState).toHaveBeenLastCalledWith(expect.objectContaining({
+      event: "checkpoint", phase: "failed", stopCause: "error", evidenceVersion: evidence.version,
+    }));
   });
   it("persists evidence and requires an independent review before verified completion", async () => {
     const result = await runReportHarness(input);
